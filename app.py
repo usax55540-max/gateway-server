@@ -5,10 +5,10 @@ app = Flask(__name__)
 DB = "gw.db"
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 DEVICE_TOKEN = os.environ["DEVICE_TOKEN"]
-UPI_ID = os.environ.get("UPI_ID", "vanshx9@ybl")
+DEFAULT_UPI = os.environ.get("UPI_ID", "vanshx9@ybl")
 PAYEE_NAME = os.environ.get("PAYEE_NAME", "Shop")
 ALLOWED_SENDERS = [s.strip().upper() for s in os.environ.get("ALLOWED_SENDERS", "").split(",") if s.strip()]
-ORDER_TTL = 1800  # 30 min
+ORDER_TTL = 1800
 OWNER_TOKENS = {}
 
 def db():
@@ -19,7 +19,13 @@ with db() as c:
     CREATE TABLE IF NOT EXISTS keys(key TEXT PRIMARY KEY, created INT);
     CREATE TABLE IF NOT EXISTS orders(order_id TEXT PRIMARY KEY, amount REAL, status TEXT, utr TEXT, created INT);
     CREATE TABLE IF NOT EXISTS sms(id INTEGER PRIMARY KEY, sender TEXT, body TEXT, amount REAL, utr TEXT, ts INT);
+    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     """)
+
+def get_upi():
+    with db() as c:
+        r = c.execute("SELECT v FROM settings WHERE k='upi'").fetchone()
+    return r["v"] if r else DEFAULT_UPI
 
 def api_ok():
     k = request.headers.get("X-API-Key", "")
@@ -32,6 +38,13 @@ def admin_ok():
 def owner_ok():
     exp = OWNER_TOKENS.get(request.headers.get("X-Owner-Token", ""))
     return bool(exp and exp > time.time())
+
+def new_key():
+    k = "gw_" + secrets.token_urlsafe(24)
+    with db() as c:
+        c.execute("DELETE FROM keys")
+        c.execute("INSERT INTO keys VALUES(?,?)", (k, int(time.time())))
+    return k
 
 def make_order(oid, base):
     now = int(time.time())
@@ -49,14 +62,14 @@ def make_order(oid, base):
             return None, "order_id already exists"
     return amt, None
 
-# ---------- Website backend ke liye (API key chahiye) ----------
+# ---------- Website backend (API key) ----------
 @app.post("/api/order")
 def create_order():
     if not api_ok(): return jsonify(error="invalid api key"), 401
     d = request.get_json(force=True)
     amt, err = make_order(str(d["order_id"]), round(float(d["amount"]), 2))
     if err: return jsonify(error=err), 409
-    return jsonify(order_id=str(d["order_id"]), pay_amount=amt)
+    return jsonify(order_id=str(d["order_id"]), pay_amount=amt, upi_id=get_upi())
 
 @app.get("/api/verify/<oid>")
 def verify(oid):
@@ -66,7 +79,12 @@ def verify(oid):
     if not r: return jsonify(error="not found"), 404
     return jsonify(order_id=oid, status=r["status"], pay_amount=r["amount"], utr=r["utr"])
 
-# ---------- Phone app ke liye ----------
+@app.get("/api/config")
+def api_config():
+    if not api_ok(): return jsonify(error="invalid api key"), 401
+    return jsonify(upi_id=get_upi(), payee=PAYEE_NAME)
+
+# ---------- Phone SMS ----------
 @app.post("/device/sms")
 def device_sms():
     if not secrets.compare_digest(request.headers.get("X-Device-Token", ""), DEVICE_TOKEN):
@@ -91,15 +109,11 @@ def device_sms():
                   (utr, amount, now - ORDER_TTL))
     return jsonify(status="ok")
 
-# ---------- API key manage ----------
+# ---------- Browser admin (backup) ----------
 @app.post("/admin/regenerate-key")
 def regen():
     if not admin_ok(): return jsonify(error="unauthorized"), 401
-    new = "gw_" + secrets.token_urlsafe(24)
-    with db() as c:
-        c.execute("DELETE FROM keys")
-        c.execute("INSERT INTO keys VALUES(?,?)", (new, int(time.time())))
-    return jsonify(api_key=new)
+    return jsonify(api_key=new_key())
 
 @app.post("/admin/revoke-key")
 def revoke():
@@ -123,7 +137,7 @@ async function go(a){
 }
 </script>"""
 
-# ---------- Customer ka Pay page (QR + auto verify) ----------
+# ---------- Customer Pay page ----------
 @app.get("/pay/create")
 def pay_create():
     try:
@@ -136,8 +150,8 @@ def pay_create():
     amt, err = make_order(oid, base)
     if err: return jsonify(error=err), 429
     note = request.args.get("note", "Order")[:30]
-    link = "upi://pay?pa=%s&pn=%s&am=%.2f&cu=INR&tn=%s" % (UPI_ID, PAYEE_NAME.replace(" ", "%20"), amt, note.replace(" ", "%20"))
-    return jsonify(order_id=oid, pay_amount=amt, upi_link=link)
+    link = "upi://pay?pa=%s&pn=%s&am=%.2f&cu=INR&tn=%s" % (get_upi(), PAYEE_NAME.replace(" ", "%20"), amt, note.replace(" ", "%20"))
+    return jsonify(order_id=oid, pay_amount=amt, upi_link=link, upi_id=get_upi())
 
 @app.get("/pay/status/<oid>")
 def pay_status(oid):
@@ -150,9 +164,18 @@ def pay_status(oid):
 def pay_page():
     return """<meta name=viewport content="width=device-width,initial-scale=1">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-<body style="font-family:sans-serif;text-align:center;padding:16px">
-<h3>Payment</h3>
-<div id=box>Loading...</div>
+<style>
+body{margin:0;background:#0B0B10;color:#fff;font-family:sans-serif;text-align:center;padding:20px}
+.card{background:#17171F;border-radius:20px;padding:22px;max-width:380px;margin:20px auto}
+.gold{color:#D4AF37}
+.amt{font-size:34px;font-weight:bold;color:#D4AF37;margin:6px 0}
+.qr{display:inline-block;padding:12px;background:#fff;border-radius:14px;margin:12px 0}
+.btn{display:inline-block;padding:13px 22px;background:#D4AF37;color:#000;border-radius:12px;text-decoration:none;font-weight:bold}
+.ok{font-size:70px;color:#2E9E5B}
+.dim{color:#888;font-size:13px}
+</style>
+<body>
+<div class=card id=box>Loading...</div>
 <script>
 const q=new URLSearchParams(location.search);
 const ret=q.get('return');
@@ -160,23 +183,25 @@ async function start(){
  const r=await fetch('/pay/create?amt='+encodeURIComponent(q.get('amt')||'0')+'&note='+encodeURIComponent(q.get('note')||'Order'));
  const o=await r.json();
  if(o.error){box.textContent=o.error;return;}
- box.innerHTML='<div style="font-size:28px;font-weight:bold">Pay exactly Rs '+o.pay_amount.toFixed(2)+'</div>'
- +'<p>Ye QR kisi bhi UPI app se scan karo (UPI: __UPI__)</p>'
- +'<div id=qr style="display:inline-block;padding:10px;background:#fff"></div><br><br>'
- +'<a href="'+o.upi_link+'" style="padding:12px 20px;background:#2e7d32;color:#fff;border-radius:6px;text-decoration:none">UPI app se pay karo</a>'
- +'<p id=st>Payment ka intezaar... (exact amount hi bhejna)</p>';
- new QRCode(document.getElementById('qr'),{text:o.upi_link,width:220,height:220});
+ box.innerHTML='<div class=gold style="letter-spacing:3px;font-weight:bold">GATEWAY X</div>'
+ +'<div class=dim>Pay exactly</div><div class=amt>&#8377; '+o.pay_amount.toFixed(2)+'</div>'
+ +'<div class=qr id=qr></div>'
+ +'<div class=dim>Pay to</div><div style="font-weight:bold">'+o.upi_id+'</div><br>'
+ +'<a class=btn href="'+o.upi_link+'">Open UPI App</a>'
+ +'<p id=st class=dim>Waiting for payment... (exact amount bhejna)</p>';
+ new QRCode(document.getElementById('qr'),{text:o.upi_link,width:210,height:210});
  const t=setInterval(async()=>{
   const s=await (await fetch('/pay/status/'+o.order_id)).json();
-  if(s.status==='paid'){clearInterval(t);st.innerHTML='<b style="color:green;font-size:22px">Payment mil gaya &#10004;</b><br>Order ID: '+o.order_id;
+  if(s.status==='paid'){clearInterval(t);
+   box.innerHTML='<div class=ok>&#10004;</div><h2 style="color:#2E9E5B">Payment Successful</h2><div class=amt>&#8377; '+o.pay_amount.toFixed(2)+'</div><div class=dim>Order: '+o.order_id+'</div>';
    if(ret){setTimeout(()=>location.href=ret+(ret.includes('?')?'&':'?')+'order_id='+o.order_id,2000);}}
   if(s.status==='expired'){clearInterval(t);st.textContent='Time khatam. Page reload karo.';}
- },4000);
+ },3000);
 }
 start();
-</script>""".replace("__UPI__", UPI_ID)
+</script>"""
 
-# ---------- Owner panel (GATEWAY X app ke liye) ----------
+# ---------- Owner panel (GATEWAY X app) ----------
 @app.post("/owner/login")
 def owner_login():
     d = request.get_json(force=True, silent=True) or {}
@@ -194,9 +219,33 @@ def owner_stats():
         n = lambda s: c.execute("SELECT COUNT(*) FROM orders WHERE status=?", (s,)).fetchone()[0]
         total = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
         amt = c.execute("SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='paid'").fetchone()[0]
+        sms = c.execute("SELECT COUNT(*) FROM sms").fetchone()[0]
+        k = c.execute("SELECT key FROM keys LIMIT 1").fetchone()
         rows = c.execute("SELECT order_id,amount,status,utr,created FROM orders ORDER BY created DESC LIMIT 100").fetchall()
-        return jsonify(total=total, paid=n("paid"), pending=n("pending"), amount=amt,
-                       orders=[dict(r) for r in rows])
+    return jsonify(total=total, paid=n("paid"), pending=n("pending"), amount=amt, sms=sms,
+                   key=(k["key"] if k else ""), upi=get_upi(), orders=[dict(r) for r in rows])
+
+@app.post("/owner/key/new")
+def owner_key_new():
+    if not owner_ok(): return jsonify(error="login again"), 401
+    return jsonify(key=new_key())
+
+@app.post("/owner/key/revoke")
+def owner_key_revoke():
+    if not owner_ok(): return jsonify(error="login again"), 401
+    with db() as c: c.execute("DELETE FROM keys")
+    return jsonify(status="revoked")
+
+@app.post("/owner/upi")
+def owner_upi():
+    if not owner_ok(): return jsonify(error="login again"), 401
+    d = request.get_json(force=True, silent=True) or {}
+    u = str(d.get("upi", "")).strip()
+    if not re.fullmatch(r"[\w.\-]{2,}@[\w]{2,}", u):
+        return jsonify(error="UPI ID sahi nahi (name@bank)"), 400
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO settings VALUES('upi',?)", (u,))
+    return jsonify(upi=u)
 
 @app.post("/owner/order/<oid>/<act>")
 def owner_act(oid, act):
